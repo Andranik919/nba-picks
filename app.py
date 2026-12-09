@@ -8,6 +8,8 @@ Secrets (Streamlit Cloud -> app -> Settings -> Secrets, or .streamlit/secrets.to
 """
 import hmac
 import json
+import time
+import uuid
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
@@ -26,17 +28,44 @@ def _fee(p):
     return 0.0175 * p * (1 - p)     # Kalshi maker fee
 
 
-@st.cache_data(ttl=60, show_spinner=False)
-def load(name):
-    r = requests.get("https://api.github.com/gists/" + st.secrets["GIST_ID"], timeout=20,
-                     headers={"Authorization": f"Bearer {st.secrets['GITHUB_TOKEN']}",
-                              "Accept": "application/vnd.github+json"})
+GH = "https://api.github.com/gists/"
+FRESH_MIN = 30                      # picks newer than this are shown without rerunning the model
+PC_TIMEOUT = 90                     # seconds to wait for the PC to pick up a request
+
+
+def _gh_headers():
+    return {"Authorization": f"Bearer {st.secrets['GITHUB_TOKEN']}", "Accept": "application/vnd.github+json"}
+
+
+def gist_files():
+    """All gist files, uncached (used while waiting for the PC)."""
+    r = requests.get(GH + st.secrets["GIST_ID"], headers=_gh_headers(), timeout=20)
     r.raise_for_status()
-    f = r.json()["files"].get(name)
+    return r.json()["files"]
+
+
+def read(files, name):
+    f = files.get(name)
     if not f:
         return None
     text = requests.get(f["raw_url"], timeout=20).text if f.get("truncated") else f["content"]
-    return json.loads(text)
+    try:
+        return json.loads(text)
+    except ValueError:
+        return None
+
+
+@st.cache_data(ttl=60, show_spinner=False)
+def load(name):
+    return read(gist_files(), name)
+
+
+def send_request():
+    rid = uuid.uuid4().hex[:12]
+    r = requests.patch(GH + st.secrets["GIST_ID"], headers=_gh_headers(), timeout=20,
+                       json={"files": {"request.json": {"content": json.dumps({"id": rid, "at": time.time()})}}})
+    r.raise_for_status()
+    return rid
 
 
 def verdict(px):
@@ -114,56 +143,104 @@ if not gate():
 st.title("🏀 NBA Picks")
 today_tab, parlay_tab, record_tab = st.tabs(["Today's picks", "Parlay", "Record"])
 
-with today_tab:
-    c1, c2 = st.columns([1, 4])
-    if c1.button("🏀 Show today's picks", type="primary"):
-        st.session_state["show"] = True
-    if c2.button("↻ Refresh"):
+def render(doc):
+    today = datetime.now(PT).date().isoformat()
+    made = datetime.fromtimestamp(doc["generated"], PT).strftime("%a %b %d, %I:%M %p PT")
+    if doc["day"] != today:
+        st.warning(f"These are the last picks, from {doc['day']} — not today's.")
+    st.caption(f"Made {made} · limit orders, 1 contract each · cancel any unfilled at the time shown")
+    df = pd.DataFrame(doc["picks"])
+    st.session_state["picks"] = df
+    if df.empty:
+        st.info("No limit orders today — nothing met the rules.")
+        return
+    only = st.toggle("Only show 55–85¢ (the range that has made money)", value=True)
+    view = df[(df["px"] >= LO) & (df["px"] < HI)] if only else df
+    a, b, c = st.columns(3)
+    a.metric("Orders", len(view))
+    b.metric("Games", view["game"].nunique())
+    c.metric("Cost if all fill", f"${(view['px'] * view['contracts']).sum():.2f}")
+    for game, g in view.groupby("game", sort=False):
+        st.subheader(f"{game} · {g['tip'].iloc[0]}")
+        t = pd.DataFrame({
+            "Prop": [f"{p} {ln}+ {s_} ({tm})" for p, ln, s_, tm in zip(g["player"], g["line"], g["stat"], g["team"])],
+            "Limit buy": [f"{sd} @ {px * 100:.0f}¢" for sd, px in zip(g["side"], g["px"])],
+            "Bid / ask": [f"{bi * 100:.0f} / {ak * 100:.0f}¢" for bi, ak in zip(g["bid"], g["ask"])],
+            "Model": g["model"].map("{:.0%}".format),
+            "Edge": g["edge"].map(lambda x: f"+{x * 100:.0f}¢"),
+            "Strategies": [f"{n}/{m}" for n, m in zip(g["n_strats"], g["n_rules"])],
+            "Cancel at": g["cancel"],
+            "": g["px"].map(verdict),
+        })
+        st.dataframe(t, hide_index=True, width="stretch")
+
+
+@st.fragment(run_every=5)
+def wait_for_pc():
+    """Polls the gist while the PC runs the model; reruns the page when the new picks are in."""
+    rid = st.session_state.get("waiting")
+    if not rid:
+        return
+    try:
+        files = gist_files()
+    except Exception as e:  # noqa: BLE001
+        st.warning(f"Checking… ({e})")
+        return
+    status = read(files, "status.json") or {}
+    beat = read(files, "watcher.json") or {}
+    waited = time.time() - st.session_state.get("asked_at", time.time())
+    mine = status.get("request_id") == rid
+    if mine and status.get("state") == "done":
+        st.session_state["doc"] = read(files, "latest.json")
+        st.session_state["waiting"] = None
         load.clear()
-        st.session_state["show"] = True
-    if st.session_state.get("show"):
+        st.rerun()
+    elif mine and status.get("state") == "error":
+        st.session_state["waiting"] = None
+        st.error(f"The model hit an error on your PC: {status.get('msg', '')}")
+    elif mine and status.get("state") == "running":
+        secs = int(time.time() - status.get("started", time.time()))
+        st.info(f"⏳ Running the model on your PC… {secs // 60}:{secs % 60:02d}. "
+                "This usually takes a few minutes; the picks appear here when it's done.")
+    elif waited > PC_TIMEOUT and time.time() - beat.get("at", 0) > 600:
+        st.session_state["waiting"] = None
+        st.error("Your PC isn't answering — it's probably off, asleep, or the watcher isn't running. "
+                 "Use **Show last picks** to see the most recent list.")
+    else:
+        st.info("📨 Sent to your PC… waiting for it to start.")
+
+
+with today_tab:
+    c1, c2, _ = st.columns([1, 1, 3])
+    if c1.button("🏀 NBA picks", type="primary", disabled=bool(st.session_state.get("waiting"))):
         try:
-            doc = load("latest.json")
+            doc = read(gist_files(), "latest.json")
+            today = datetime.now(PT).date().isoformat()
+            if doc and doc.get("day") == today and time.time() - doc.get("generated", 0) < FRESH_MIN * 60:
+                st.session_state["doc"] = doc            # made in the last 30 min: show it right away
+            else:
+                st.session_state["waiting"] = send_request()
+                st.session_state["asked_at"] = time.time()
+                st.session_state["doc"] = None
         except Exception as e:  # noqa: BLE001
-            st.error(f"Couldn't load picks: {e}")
-            st.stop()
-        if not doc:
+            st.error(f"Couldn't reach the picks store: {e}")
+    if c2.button("Show last picks"):
+        load.clear()
+        st.session_state["doc"] = load("latest.json")
+        if not st.session_state["doc"]:
             st.info("No picks have been posted yet.")
-            st.stop()
-        today = datetime.now(PT).date().isoformat()
-        made = datetime.fromtimestamp(doc["generated"], PT).strftime("%a %b %d, %I:%M %p PT")
-        if doc["day"] != today:
-            st.warning(f"Today's picks aren't posted yet. Showing the last list, for {doc['day']}.")
-        st.caption(f"Posted {made} · limit orders, 1 contract each · cancel any unfilled at the time shown")
-        df = pd.DataFrame(doc["picks"])
-        st.session_state["picks"] = df
-        if df.empty:
-            st.info("No limit orders today.")
-        else:
-            only = st.toggle("Only show 55–85¢ (the range that has made money)", value=True)
-            view = df[(df["px"] >= LO) & (df["px"] < HI)] if only else df
-            a, b, c = st.columns(3)
-            a.metric("Orders", len(view))
-            b.metric("Games", view["game"].nunique())
-            c.metric("Cost if all fill", f"${(view['px'] * view['contracts']).sum():.2f}")
-            for game, g in view.groupby("game", sort=False):
-                st.subheader(f"{game} · {g['tip'].iloc[0]}")
-                t = pd.DataFrame({
-                    "Prop": [f"{p} {ln}+ {s} ({tm})" for p, ln, s, tm in zip(g["player"], g["line"], g["stat"], g["team"])],
-                    "Limit buy": [f"{sd} @ {px * 100:.0f}¢" for sd, px in zip(g["side"], g["px"])],
-                    "Bid / ask": [f"{bi * 100:.0f} / {ak * 100:.0f}¢" for bi, ak in zip(g["bid"], g["ask"])],
-                    "Model": g["model"].map("{:.0%}".format),
-                    "Edge": g["edge"].map(lambda x: f"+{x * 100:.0f}¢"),
-                    "Strategies": [f"{n}/{m}" for n, m in zip(g["n_strats"], g["n_rules"])],
-                    "Cancel at": g["cancel"],
-                    "": g["px"].map(verdict),
-                })
-                st.dataframe(t, hide_index=True, width="stretch")
+    if st.session_state.get("waiting"):
+        wait_for_pc()
+    elif st.session_state.get("doc"):
+        render(st.session_state["doc"])
+    else:
+        st.caption("Press **NBA picks** to run today's model. If picks were made in the last 30 minutes "
+                   "they show right away.")
 
 with parlay_tab:
     df = st.session_state.get("picks")
     if df is None:
-        st.info("Press **Show today's picks** first.")
+        st.info("Press **NBA picks** first.")
     elif df.empty:
         st.info("No picks today.")
     else:
